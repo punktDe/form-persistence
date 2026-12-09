@@ -59,8 +59,11 @@ class FormDataRepository extends Repository
      */
     public function findAllUniqueForms(): iterable
     {
+        // Only aggregates and the grouped fields are selected here, the form data sample of each group is
+        // fetched separately. Selecting the whole entity fails with sql_mode=only_full_group_by.
         $queryBuilder = $this->createQueryBuilder('form');
-        return $queryBuilder
+        $formGroups = $queryBuilder
+            ->select('MIN(form.Persistence_Object_Identifier) AS sampleIdentifier')
             ->groupBy('form.siteName')
             ->addgroupBy('form.formIdentifier')
             ->addGroupBy('form.hash')
@@ -68,7 +71,25 @@ class FormDataRepository extends Repository
             ->addSelect('count(form) AS entryCount')
             ->addSelect('MAX(form.date) as latestDate')
             ->orderBy('latestDate', QueryInterface::ORDER_DESCENDING)
-            ->getQuery()->execute();
+            ->getQuery()->getScalarResult();
+
+        $formDataSamples = $this->findFormDataByIdentifiers(array_column($formGroups, 'sampleIdentifier'));
+
+        $uniqueForms = [];
+        foreach ($formGroups as $formGroup) {
+            if (!isset($formDataSamples[$formGroup['sampleIdentifier']])) {
+                // removed since the groups were determined
+                continue;
+            }
+
+            $uniqueForms[] = [
+                0 => $formDataSamples[$formGroup['sampleIdentifier']],
+                'entryCount' => (int)$formGroup['entryCount'],
+                'latestDate' => $formGroup['latestDate'],
+            ];
+        }
+
+        return $uniqueForms;
     }
 
     /**
@@ -210,20 +231,33 @@ class FormDataRepository extends Repository
         });
     }
 
+    /**
+     * @return FormData[] one form data sample for every distinct value of the given field
+     */
     protected function findAllUnique(string $groupField): array
     {
-        $queryBuilder = parent::createQueryBuilder('form');
-        $formDataGroupedBySite = $queryBuilder
+        $sampleIdentifiers = parent::createQueryBuilder('form')
+            ->select('MIN(form.Persistence_Object_Identifier) AS sampleIdentifier')
             ->groupBy($groupField)
-            ->getQuery()->execute();
+            ->getQuery()->getScalarResult();
 
-        $formDataSample = [];
+        return array_values($this->findFormDataByIdentifiers(array_column($sampleIdentifiers, 'sampleIdentifier')));
+    }
 
-        /** @var FormData $formData */
-        foreach ($formDataGroupedBySite as $formData) {
-            $formDataSample[] = $formData;
+    /**
+     * @param string[] $identifiers
+     * @return FormData[] indexed by their identifier
+     */
+    protected function findFormDataByIdentifiers(array $identifiers): array
+    {
+        if ($identifiers === []) {
+            return [];
         }
 
-        return $formDataSample;
+        $queryBuilder = parent::createQueryBuilder('form', 'form.Persistence_Object_Identifier');
+        return $queryBuilder
+            ->where($queryBuilder->expr()->in('form.Persistence_Object_Identifier', ':identifiers'))
+            ->setParameter('identifiers', $identifiers)
+            ->getQuery()->execute();
     }
 }
